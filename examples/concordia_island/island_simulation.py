@@ -330,6 +330,7 @@ class IslandConcordiaSimulation:
       rescripting_agents: Sequence[str] = (),
       rescripting_duration_ticks: float = 0.5,
       tracked_agents: Sequence[str] = (),
+      rescripting_judge_model: language_model.LanguageModel | None = None,
   ):
     from examples.concordia_island.sim import economic_profile as econ_prof_lib  # pylint: disable=g-import-not-at-top
 
@@ -389,6 +390,16 @@ class IslandConcordiaSimulation:
           f"tracked_agents not in this run's population: {unknown}"
       )
 
+    # The clock the game master runs on, which rescripting agents also read.
+    shared_clock = next(
+        (
+            i.params.get("clock")
+            for i in self._config.instances
+            if i.role == prefab_lib.Role.GAME_MASTER and "clock" in i.params
+        ),
+        None,
+    )
+
     for instance in self._config.instances:
       mutable_params: dict[str, Any] = dict(instance.params)
       if instance.role == prefab_lib.Role.GAME_MASTER:
@@ -410,6 +421,8 @@ class IslandConcordiaSimulation:
         mutable_params["big_five"] = big_five
         if mutable_params["name"] in rescripting_set:
           mutable_params["nightly_rescripting"] = True
+          mutable_params["rescripting_clock"] = shared_clock
+          mutable_params["rescripting_judge_model"] = rescripting_judge_model
           mutable_params["rescripting_duration_ticks"] = (
               rescripting_duration_ticks
           )

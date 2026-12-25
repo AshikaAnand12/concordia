@@ -35,6 +35,12 @@ Time cost: the exercise occupies ``duration_ticks`` of the last waking tick
 whole ticks, so this is expressed to the agent as a constraint on what it does
 in that tick, and the memory entry is time-stamped when the exercise starts.
 
+Only something that happened today is rehearsed. The model sees today's
+memories and no older ones, and the chosen moment is then checked: a moment
+that was only remembered or talked about today, in which nobody else did
+anything hurtful, or that an earlier night already covered, is skipped and
+nothing is added to memory.
+
 The exercise runs in ``post_act`` (after the agent's last action of the day,
 before the nighttime Game Masters) and at most once per simulated date. If the
 agent does not act during the final tick, it runs on the agent's first action
@@ -42,6 +48,10 @@ of the night instead; if the agent never observes the final tick at all (for
 example, a conversation that started at 7 PM keeps its observations stamped
 7 PM), it runs when the next morning's first observation arrives, still dated
 the previous night. Each result records which of these triggered it.
+
+Given the simulation clock, the component also reads the time from it, so a
+conversation cut off at 9 PM (whose observations still say 7 PM) no longer
+pushes the exercise to the next morning.
 """
 
 from collections.abc import Sequence
@@ -99,6 +109,8 @@ class NightlyRescripting(
       context_components: Sequence[str] = (),
       num_memories: int = 60,
       pre_act_label: str = '\nTonight before bed',
+      clock: Any | None = None,
+      judge_model: language_model.LanguageModel | None = None,
   ):
     """Initializes the component.
 
@@ -114,6 +126,11 @@ class NightlyRescripting(
         the exercise the agent's identity and situation.
       num_memories: How many recent memories to scan for today's events.
       pre_act_label: Label for the pre-act context shown in the final tick.
+      clock: The shared simulation clock. None relies on observation time
+        stamps alone.
+      judge_model: Model for the checks on whether the chosen moment may be
+        rehearsed, ideally one that reasons before answering. None uses
+        `model`.
     """
     super().__init__(pre_act_label)
     if not 0.0 < duration_ticks <= 1.0:
@@ -128,6 +145,8 @@ class NightlyRescripting(
     self._memory_component_key = memory_component_key
     self._context_components = tuple(context_components)
     self._num_memories = num_memories
+    self._clock = clock
+    self._judge = judge_model or model
 
     duration_min = round(duration_ticks * tick_interval_minutes)
     self._duration_min = duration_min
@@ -179,6 +198,13 @@ class NightlyRescripting(
       )
     return ''
 
+  def _sync_with_clock(self) -> None:
+    """Moves the current time forward to the simulation clock's time."""
+    # Before the first observation there is no day to rehearse.
+    if self._clock is None or not self._current_date:
+      return
+    self.pre_observe(f'[{self._clock.get_pre_act_value().strip()}]')
+
   def _in_final_waking_tick(self) -> bool:
     return (
         self._final_tick_start_min
@@ -201,6 +227,7 @@ class NightlyRescripting(
   # --------------------------------------------------------------------------
 
   def _make_pre_act_value(self) -> str:
+    self._sync_with_clock()
     if not (self._due_today() and self._in_final_waking_tick()):
       return ''
     name = self._agent_name
@@ -237,6 +264,7 @@ class NightlyRescripting(
 
   def post_act(self, action_attempt: str) -> str:
     del action_attempt
+    self._sync_with_clock()
     if self._due_today():
       trigger = 'final_tick' if self._in_final_waking_tick() else 'night'
       self._handle(self._current_date, trigger=trigger)
@@ -283,8 +311,7 @@ class NightlyRescripting(
     with recall_log.unrecorded():
       recent = memory.retrieve_recent(limit=self._num_memories)
     recent = [m for m in recent if MEMORY_MARKER not in m]
-    today = [m for m in recent if date in m]
-    return today if today else recent[-20:]
+    return [m for m in recent if date in m]
 
   def _run_exercise(self, date: str) -> dict[str, Any]:
     name = self._agent_name
@@ -296,6 +323,11 @@ class NightlyRescripting(
         'duration_ticks': self._duration_ticks,
     }
 
+    if not memories:
+      result = {**base, 'status': 'no_negative_interaction'}
+      self._log(result)
+      return result
+
     prompt = interactive_document.InteractiveDocument(self._model)
     # Sibling pre-act values are still cached during POST_ACT.
     context = self._build_agent_context()
@@ -306,8 +338,8 @@ class NightlyRescripting(
     )
 
     had_negative = prompt.yes_no_question(
-        f'Did {name} have an interaction with someone today (in person or'
-        f' online) that left {name} feeling a negative emotion such as'
+        f'Did someone say or do something to {name} today, in person or'
+        f' online, that left {name} feeling a negative emotion such as'
         f' {_NEGATIVE_EMOTIONS}?'
     )
     if not had_negative:
@@ -323,6 +355,12 @@ class NightlyRescripting(
         max_tokens=80,
         terminators=('\n\n',),
     ).strip()
+
+    skip = self._reason_to_skip(date, memories, event)
+    if skip:
+      result = {**base, 'status': skip, 'negative_event': event}
+      self._log(result)
+      return result
 
     rehearsal = prompt.open_question(
         f'It is {_format_clock(self._exercise_start_min)} and {name} is at'
@@ -362,6 +400,55 @@ class NightlyRescripting(
     }
     self._log(result)
     return result
+
+  def _ask_judge(self, statements: Sequence[str], question: str) -> bool:
+    document = interactive_document.InteractiveDocument(self._judge)
+    for statement in statements:
+      document.statement(statement)
+    return document.yes_no_question(question)
+
+  def _reason_to_skip(
+      self, date: str, memories: Sequence[str], event: str
+  ) -> str:
+    """Returns why `event` must not be rehearsed tonight, or an empty string."""
+    name = self._agent_name
+    # The hurtful-act and repeat checks see the sentence without the day's
+    # memories, so the surrounding story does not sway the answer. The wording
+    # matters: asking about "another person" made qwen3:8b discount the very
+    # person named in the sentence.
+    moment = f'A moment from {name}\'s day: {event}'
+    if not self._ask_judge(
+        [moment],
+        f'In that moment, did someone accuse, criticize, mock, insult, reject,'
+        f' dismiss or take credit from {name}?',
+    ):
+      return 'no_negative_interaction'
+    if not self._ask_judge(
+        [
+            f'What happened to {name} today ({date}):\n'
+            + '\n'.join(memories),
+            moment,
+        ],
+        f'Did that moment actually take place during today ({date})? Answer No'
+        f' if {name} only remembered, thought about, imagined or talked about'
+        ' it today.',
+    ):
+      return 'not_from_today'
+    earlier = [
+        r['negative_event']
+        for r in self._results
+        if r.get('status') == 'rescripted'
+    ]
+    if earlier and self._ask_judge(
+        [
+            'Earlier incidents:\n' + '\n'.join(f'- {e}' for e in earlier),
+            f'New account: {event}',
+        ],
+        'Is the new account a retelling of one of the earlier incidents (same'
+        ' other person, same thing done), rather than a different incident?',
+    ):
+      return 'already_rehearsed'
+    return ''
 
   def _log(self, result: dict[str, Any]) -> None:
     self._logging_channel({
@@ -407,8 +494,9 @@ def maybe_add_to_entity(
 
   Args:
     params: The prefab's params mapping. Reads ``nightly_rescripting``
-      (bool), ``rescripting_duration_ticks`` (float) and
-      ``tick_interval_minutes`` (int).
+      (bool), ``rescripting_duration_ticks`` (float),
+      ``tick_interval_minutes`` (int), ``rescripting_clock`` and
+      ``rescripting_judge_model``.
     components: The prefab's component dict, updated in place.
     component_orders: Component-order lists for the act component(s); the
       rescripting key is appended to each so its context reaches the action
@@ -425,6 +513,8 @@ def maybe_add_to_entity(
       duration_ticks=float(params.get('rescripting_duration_ticks', 0.5)),
       tick_interval_minutes=int(params.get('tick_interval_minutes', 120)),
       context_components=tuple(context_components),
+      clock=params.get('rescripting_clock'),
+      judge_model=params.get('rescripting_judge_model'),
   )
   components[DEFAULT_RESCRIPTING_COMPONENT_KEY] = component
   for order in component_orders:

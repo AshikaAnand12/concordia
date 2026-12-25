@@ -22,6 +22,7 @@ from concordia.agents import entity_agent
 from concordia.associative_memory import basic_associative_memory
 from concordia.components.agent import concat_act_component
 from concordia.components.agent import memory as memory_component
+from concordia.components.agent import observation as observation_component
 from concordia.language_model import language_model
 from concordia.typing import entity as entity_lib
 from examples.concordia_island.sim import nightly_rescripting as nr_lib
@@ -35,8 +36,17 @@ _REHEARSAL = 'I could have asked David whether he was having a hard day.'
 class _ScriptedModel(language_model.LanguageModel):
   """Answers yes/no with `negative`, and returns canned open answers."""
 
-  def __init__(self, negative: bool = True):
+  def __init__(
+      self,
+      negative: bool = True,
+      from_today: bool = True,
+      repeat: bool = False,
+      hurtful: bool = True,
+  ):
     self.negative = negative
+    self.from_today = from_today
+    self.repeat = repeat
+    self.hurtful = hurtful
     self.text_prompts: list[str] = []
     self.choice_prompts: list[str] = []
 
@@ -70,17 +80,39 @@ class _ScriptedModel(language_model.LanguageModel):
       seed: int | None = None,
   ) -> tuple[int, str, Mapping[str, Any]]:
     self.choice_prompts.append(prompt)
-    if 'negative emotion' in prompt:
-      # Options are rendered as "  (a) Yes" lines; responses are the letters.
-      want = 'Yes' if self.negative else 'No'
-      for i, r in enumerate(responses):
-        if f'({r}) {want}' in prompt:
-          return i, r, {}
+    # Options are rendered as "  (a) Yes" lines; responses are the letters.
+    # The document accumulates, so check the later questions first.
+    answer = None
+    if 'retelling of one of the earlier' in prompt:
+      answer = self.repeat
+    elif 'mock, insult' in prompt:
+      answer = self.hurtful
+    elif 'actually take place' in prompt:
+      answer = self.from_today
+    elif 'negative emotion' in prompt:
+      answer = self.negative
+    if answer is not None:
+      want = 'Yes' if answer else 'No'
+      # Read the letter from the latest question; earlier ones are also there.
+      positions = [prompt.rfind(f'({r}) {want}') for r in responses]
+      i = positions.index(max(positions))
+      return i, responses[i], {}
     return 0, responses[0], {}
 
 
+class _Clock:
+
+  def __init__(self, time: str):
+    self.time = time
+
+  def get_pre_act_value(self) -> str:
+    return self.time + '\n'
+
+
 def _make_agent(
-    model: language_model.LanguageModel, duration_ticks: float = 0.5
+    model: language_model.LanguageModel,
+    duration_ticks: float = 0.5,
+    clock: _Clock | None = None,
 ) -> tuple[
     entity_agent.EntityAgent,
     nr_lib.NightlyRescripting,
@@ -97,6 +129,7 @@ def _make_agent(
       agent_name=_NAME,
       duration_ticks=duration_ticks,
       tick_interval_minutes=120,
+      clock=clock,
   )
   act = concat_act_component.ConcatActComponent(
       model=model, component_order=[nr_lib.DEFAULT_RESCRIPTING_COMPONENT_KEY]
@@ -106,6 +139,7 @@ def _make_agent(
       act_component=act,
       context_components={
           mem_key: mem,
+          'observation_to_memory': observation_component.ObservationToMemory(),
           nr_lib.DEFAULT_RESCRIPTING_COMPONENT_KEY: nr,
       },
   )
@@ -254,6 +288,60 @@ class NightlyRescriptingTest(absltest.TestCase):
     self.assertIn(
         '[Sunday, January 4th, 10:00 PM]', _rescripting_memories(bank)[0]
     )
+
+  def test_clock_reaching_final_tick_beats_stale_observation_time(self):
+    clock = _Clock('Sunday, January 4th, 7:00 PM')
+    agent, nr, bank = _make_agent(_ScriptedModel(), clock=clock)
+    agent.observe(_obs('7:00 PM'))
+    agent.act(entity_lib.free_action_spec(call_to_action='Speak.'))
+    self.assertEmpty(nr.get_results())
+
+    clock.time = 'Sunday, January 4th, 9:00 PM'
+    agent.act(entity_lib.free_action_spec(call_to_action='Speak.'))
+
+    self.assertEqual(nr.get_results()[0]['trigger'], 'final_tick')
+    self.assertLen(_rescripting_memories(bank), 1)
+
+  def test_day_without_memories_from_today_is_not_rehearsed(self):
+    model = _ScriptedModel()
+    _, nr, bank = _make_agent(model)
+    bank.add('[Saturday, January 3rd, 1:00 PM] David snapped at Maria.')
+    nr._handle('January 4th', trigger='night')
+
+    self.assertEqual(nr.get_results()[0]['status'], 'no_negative_interaction')
+    self.assertEmpty(model.choice_prompts)
+    self.assertEmpty(_rescripting_memories(bank))
+
+  def test_moment_only_remembered_today_is_skipped(self):
+    agent, nr, bank = _make_agent(_ScriptedModel(from_today=False))
+    agent.observe(_obs('9:00 PM'))
+    agent.act(entity_lib.free_action_spec(call_to_action='Act.'))
+
+    self.assertEqual(nr.get_results()[0]['status'], 'not_from_today')
+    self.assertEmpty(_rescripting_memories(bank))
+
+  def test_moment_where_nobody_was_hurtful_is_skipped(self):
+    agent, nr, bank = _make_agent(_ScriptedModel(hurtful=False))
+    agent.observe(_obs('9:00 PM'))
+    agent.act(entity_lib.free_action_spec(call_to_action='Act.'))
+
+    self.assertEqual(nr.get_results()[0]['status'], 'no_negative_interaction')
+    self.assertEmpty(_rescripting_memories(bank))
+
+  def test_already_rehearsed_moment_is_skipped(self):
+    model = _ScriptedModel()
+    agent, nr, bank = _make_agent(model)
+    agent.observe(_obs('9:00 PM'))
+    agent.act(entity_lib.free_action_spec(call_to_action='Act.'))
+    model.repeat = True
+    agent.observe(_obs('9:00 PM', day='Monday, January 5th'))
+    agent.act(entity_lib.free_action_spec(call_to_action='Act.'))
+
+    self.assertEqual(
+        [r['status'] for r in nr.get_results()],
+        ['rescripted', 'already_rehearsed'],
+    )
+    self.assertLen(_rescripting_memories(bank), 1)
 
   def test_state_round_trip(self):
     model = _ScriptedModel()

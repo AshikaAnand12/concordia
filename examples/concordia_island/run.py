@@ -912,6 +912,13 @@ def run_experiment(config: ExperimentConfig) -> dict[str, Any]:
         rescripting_names,
     )
 
+  # Rescripting's checks on what may be rehearsed need a model that reasons.
+  judge_model = None
+  if rescripting_names and config.api_type == "ollama":
+    judge_model = _build_language_model(
+        config._replace(think="on")
+    )
+
   sim = island_simulation.IslandConcordiaSimulation(
       agent_configs=agent_configs,
       model=model,
@@ -939,6 +946,7 @@ def run_experiment(config: ExperimentConfig) -> dict[str, Any]:
       rescripting_agents=rescripting_names,
       rescripting_duration_ticks=config.rescripting_duration,
       tracked_agents=tracked_names,
+      rescripting_judge_model=judge_model,
   )
 
   with open(
