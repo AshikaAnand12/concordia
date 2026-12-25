@@ -327,6 +327,9 @@ class IslandConcordiaSimulation:
       laid_off_agents: Sequence[str] = (),
       clock: Any | None = None,
       player_session: human_player.Session | None = None,
+      rescripting_agents: Sequence[str] = (),
+      rescripting_duration_ticks: float = 0.5,
+      tracked_agents: Sequence[str] = (),
   ):
     from examples.concordia_island.sim import economic_profile as econ_prof_lib  # pylint: disable=g-import-not-at-top
 
@@ -369,6 +372,23 @@ class IslandConcordiaSimulation:
     self._embedder = embedder
     self._max_ticks = max_ticks
 
+    # Nightly positive-rescripting manipulation (see sim/nightly_rescripting).
+    rescripting_set = set(rescripting_agents)
+    known_names = {cfg.name for cfg in agent_configs}
+    unknown = sorted(rescripting_set - known_names)
+    if unknown:
+      raise ValueError(
+          f"rescripting_agents not in this run's population: {unknown}"
+      )
+    # Psychometric tracking (ExperienceReflection) for a subset of agents.
+    # Empty means every agent is tracked.
+    tracked_set = set(tracked_agents)
+    unknown = sorted(tracked_set - known_names)
+    if unknown:
+      raise ValueError(
+          f"tracked_agents not in this run's population: {unknown}"
+      )
+
     for instance in self._config.instances:
       mutable_params: dict[str, Any] = dict(instance.params)
       if instance.role == prefab_lib.Role.GAME_MASTER:
@@ -384,8 +404,15 @@ class IslandConcordiaSimulation:
         # Pass tick interval so entity components (e.g. ExperienceReflection)
         # can compute time-based periods.
         mutable_params["tick_interval_minutes"] = tick_interval_minutes
-        mutable_params["experience_sampling"] = experience_sampling
+        mutable_params["experience_sampling"] = experience_sampling and (
+            not tracked_set or mutable_params["name"] in tracked_set
+        )
         mutable_params["big_five"] = big_five
+        if mutable_params["name"] in rescripting_set:
+          mutable_params["nightly_rescripting"] = True
+          mutable_params["rescripting_duration_ticks"] = (
+              rescripting_duration_ticks
+          )
         if player_session and mutable_params["name"] == player_session.name:
           if agent_prefab not in ("esa", "entity", "rational", "minimal"):
             raise ValueError(f"Unsupported player prefab: {agent_prefab!r}")

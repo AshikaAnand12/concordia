@@ -1255,7 +1255,9 @@ class ExperienceReflection(
       raw_results = concurrency.run_tasks(parallel)
       for unused_name, result in raw_results.items():
         if result:
-          self._results.append(result)
+          self._results.append(
+              {**result, 'sim_time': self._current_time_str}
+          )
     except Exception as e:  # pylint: disable=broad-exception-caught
       logging.warning(
           'ExperienceReflection parallel batch failed at tick %d: %s',
@@ -1890,7 +1892,9 @@ class ExperienceReflection(
       raw_results = concurrency.run_tasks(parallel_tasks)
       for unused_task_name, result in raw_results.items():
         if result:
-          self._results.append(result)
+          self._results.append(
+              {**result, 'sim_time': self._current_time_str}
+          )
           final_results.append(result)
 
     return final_results

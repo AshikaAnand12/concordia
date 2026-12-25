@@ -352,6 +352,35 @@ Every run writes the following files into `--output_dir`:
 - `simulation_state.json` & `performance.json` — run metadata, conversations, location events, and timing stats
 - `simulation_structured.json`, `raw_log.json`, and `simulation_log.html` — full Concordia simulation logs
 
+### Nightly positive rescripting (treatment vs. control)
+
+`--nightly_rescripting=True` adds a pre-sleep exercise
+(`sim/nightly_rescripting.py`). In the last waking tick of each day, treated
+agents check whether they had an interaction that left them with a negative
+emotion. If they did, they recall the most upsetting one and mentally rehearse
+two or three more constructive ways they could have reacted. The rehearsal is
+added to memory as a time-stamped, untagged entry (so the agent is not told it is an
+intervention) next to (not in place
+of) the original memory. `--rescripting_duration=0.5` (default) reserves the
+final hour of the 9–11 PM tick for it; `1.0` uses the whole tick.
+
+Run the two arms with identical settings, changing only the flag:
+
+```bash
+COMMON=(--personas_date=concordia_island_100 --agents=4 --ticks=240
+  --agent_prefab=esa --engine_type=async --api_type=ollama --model_name=qwen3:8b
+  --think=off --tracked_agents="Jacqueline Williams")
+python -m examples.concordia_island.run "${COMMON[@]}" --output_dir=./local_runs/control
+python -m examples.concordia_island.run "${COMMON[@]}" --output_dir=./local_runs/treatment \
+  --nightly_rescripting=True --rescripting_agents="Jacqueline Williams"
+```
+
+`--rescripting_agents` takes comma-separated names, or `all` (the default when
+empty). `--tracked_agents` limits the psychometric surveys and journal to the
+named agents (empty = everyone), which also saves many model calls. Treated runs write `rescripting_agents.json` and `rescripting_log.json`
+(per agent and date: `rescripted` or `no_negative_interaction`, plus the
+recalled event and the rehearsal). Compare arms on `experience_data.json`.
+
 ---
 
 ## 5. Simulation Studio & Map Dashboard (`ui/`)
@@ -408,3 +437,11 @@ python -m examples.concordia_island.ui.map_dashboard \
   --geography=concordia_island \
   --port=8080
 ```
+
+## Long runs
+
+`--stream_logs=True` writes turn logs to `raw_log.jsonl` as the run goes, so
+memory does not grow with the logs. `touch <output_dir>/STOP`, SIGTERM or
+`--stop_at` ends a run cleanly, with the final survey and all outputs.
+`recall_log.jsonl` records when rehearsal memories are retrieved.
+`run_rescripting_experiment.sh` launches both arms.

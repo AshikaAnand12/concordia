@@ -42,6 +42,7 @@ from concordia.utils import async_measurements as async_measurements_lib
 from examples.concordia_island.prefabs import island_entity
 from examples.concordia_island.sim import experience_reflection as experience_reflection_lib
 from examples.concordia_island.sim import important_memories as important_memories_lib
+from examples.concordia_island.sim import nightly_rescripting as nightly_rescripting_lib
 from examples.concordia_island.sim import schedule_awareness as schedule_awareness_lib
 
 
@@ -494,6 +495,15 @@ class IslandConvoEntity(prefab_lib.Prefab):
         last_sentence_key,
         pink_noise_strategy_key,
     ]
+
+    nightly_rescripting_lib.maybe_add_to_entity(
+        self.params,
+        components,
+        [basic_component_order, convo_component_order],
+        model,
+        name,
+        context_components=basic_component_order,
+    )
 
     act_component = SwitchingActComponent(
         model=model,

@@ -92,6 +92,9 @@ from examples.concordia_island.sim import event_schedule
 from examples.concordia_island.sim import experience_reflection as experience_reflection_lib
 from examples.concordia_island.sim import fixed_clock
 from examples.concordia_island.sim import locations
+from examples.concordia_island.sim import nightly_rescripting as nightly_rescripting_lib
+from examples.concordia_island.sim import recall_log as recall_log_lib
+from examples.concordia_island.sim import run_control as run_control_lib
 from examples.concordia_island.sim import social_scheduler as social_scheduler_lib
 from examples.concordia_island.sim import structured_log_adapter
 import numpy as np
@@ -323,6 +326,60 @@ _FISCAL_CONFIG = flags.DEFINE_enum(
     "lump sum from Thursday 2026-01-08, 9:00 AM (then on the 8th of each "
     "month).",
 )
+_THINK = flags.DEFINE_enum(
+    "think",
+    "default",
+    ["default", "on", "off"],
+    "Reasoning ('thinking') mode for --api_type=ollama. 'off' is much faster"
+    " on reasoning models such as qwen3; 'default' keeps Ollama's default."
+    " Note: gpt-oss cannot fully disable thinking.",
+)
+_STOP_AT = flags.DEFINE_string(
+    "stop_at",
+    "",
+    "Simulated date and time (ISO, e.g. 2026-01-13T07:00) at which to end the"
+    " run cleanly, with the final survey and all outputs. A run also ends"
+    " cleanly when <output_dir>/STOP is created or on SIGTERM.",
+)
+_STREAM_LOGS = flags.DEFINE_bool(
+    "stream_logs",
+    False,
+    "Write turn logs to raw_log.jsonl as the run goes instead of holding them in"
+    " memory. Use for long runs. The HTML and structured logs then contain"
+    " memories but no turn entries.",
+)
+_CONTEXT_WINDOW = flags.DEFINE_integer(
+    "context_window",
+    0,
+    "Context size in tokens for --api_type=ollama. 0 keeps the server's default,"
+    " which silently truncates longer prompts.",
+)
+_TRACKED_AGENTS = flags.DEFINE_string(
+    "tracked_agents",
+    "",
+    "Comma-separated names of the only agents who get the psychometric"
+    " surveys and journal (--experience_sampling). Empty = every agent."
+    " Untracked agents skip these model calls, which speeds runs up.",
+)
+_NIGHTLY_RESCRIPTING = flags.DEFINE_bool(
+    "nightly_rescripting",
+    False,
+    "Treatment arm: before sleep, treated agents replay their most negative"
+    " interaction of the day and rehearse more positive ways they could have"
+    " reacted (see sim/nightly_rescripting.py). Off = control arm.",
+)
+_RESCRIPTING_AGENTS = flags.DEFINE_string(
+    "rescripting_agents",
+    "",
+    "Comma-separated names of agents who do the nightly rescripting, or 'all'."
+    " Only used with --nightly_rescripting. Defaults to 'all' when empty.",
+)
+_RESCRIPTING_DURATION = flags.DEFINE_float(
+    "rescripting_duration",
+    0.5,
+    "Fraction of the last waking tick the rescripting takes: 0.5 (the final"
+    " hour with 2-hour ticks) or 1.0 (the whole tick).",
+)
 
 
 class DummyEmbedder:
@@ -379,6 +436,14 @@ class ExperimentConfig(NamedTuple):
   enable_nighttime_marketplace: bool = False
   marketplace_rounds: int = 5
   fiscal_config: str = "control"
+  think: str = "default"
+  tracked_agents: str = ""
+  nightly_rescripting: bool = False
+  rescripting_agents: str = ""
+  rescripting_duration: float = 0.5
+  context_window: int = 0
+  stop_at: str = ""
+  stream_logs: bool = False
 
 
 def _get_sim_snapshot(sim) -> Mapping[str, Any]:
@@ -438,6 +503,60 @@ def _get_sim_snapshot(sim) -> Mapping[str, Any]:
   return snapshot
 
 
+def _collect_component_results(sim, key: str, type_) -> dict[str, Any]:
+  """Returns {entity name: component.get_results()} for entities having it."""
+  results = {}
+  for entity in sim.entities:
+    try:
+      component = entity.get_component(key, type_=type_)
+      results[entity.name] = component.get_results()
+    except (KeyError, AttributeError, TypeError):
+      pass
+  return results
+
+
+def _write_checkpoint(sim, output_dir: str, recall=None) -> None:
+  """Saves the measurements gathered so far, so a crash loses little.
+
+  Writes the experience data, rescripting log, agent memories and recall counts
+  to ``checkpoint/``; the final files are still written at
+  the end of the run. Never raises: a failed checkpoint must not stop a run.
+
+  Args:
+    sim: The running simulation.
+    output_dir: The run's output directory.
+  """
+  try:
+    checkpoint_dir = os.path.join(output_dir, "checkpoint")
+    os.makedirs(checkpoint_dir, exist_ok=True)
+    data = {
+        "experience_data.json": _collect_component_results(
+            sim,
+            "ExperienceReflection",
+            experience_reflection_lib.ExperienceReflection,
+        ),
+        "rescripting_log.json": _collect_component_results(
+            sim,
+            nightly_rescripting_lib.DEFAULT_RESCRIPTING_COMPONENT_KEY,
+            nightly_rescripting_lib.NightlyRescripting,
+        ),
+        "entity_memories.json": {
+            e.name: list(
+                e.get_component("__memory__").get_all_memories_as_text()
+            )
+            for e in sim.entities
+        },
+        "recall_summary.json": recall.summary() if recall else {},
+    }
+    for filename, payload in data.items():
+      path = os.path.join(checkpoint_dir, filename)
+      with open(path + ".tmp", "w", encoding="utf-8") as f:
+        json.dump(payload, f, indent=2, default=str)
+      os.replace(path + ".tmp", path)
+  except Exception as e:  # pylint: disable=broad-exception-caught
+    logging.warning("Checkpoint failed: %s", e)
+
+
 def _build_language_model(config: ExperimentConfig):
   """Initializes the Concordia language model without canned fallbacks."""
   if config.use_mock:
@@ -471,12 +590,28 @@ def _build_language_model(config: ExperimentConfig):
       api_type,
       model_name,
   )
-  base_model = contrib_language_models.language_model_setup(
-      api_type=api_type,
-      model_name=model_name,
-      api_key=api_key,
-      device=config.device or None,
-  )
+  if config.think != "default" and api_type != "ollama":
+    raise ValueError("--think is only supported with --api_type=ollama")
+  if config.context_window and api_type != "ollama":
+    raise ValueError("--context_window is only supported with --api_type=ollama")
+  if api_type == "ollama" and (
+      config.think != "default" or config.context_window
+  ):
+    from concordia.contrib.language_models.ollama import ollama_model  # pylint: disable=g-import-not-at-top
+
+    base_model = ollama_model.OllamaLanguageModel(
+        model_name,
+        think=None if config.think == "default" else config.think == "on",
+        context_window=config.context_window or None,
+    )
+    logging.info("Ollama thinking mode: %s", config.think)
+  else:
+    base_model = contrib_language_models.language_model_setup(
+        api_type=api_type,
+        model_name=model_name,
+        api_key=api_key,
+        device=config.device or None,
+    )
 
   return retry_wrapper.RetryLanguageModel(
       base_model,
@@ -756,6 +891,27 @@ def run_experiment(config: ExperimentConfig) -> dict[str, Any]:
   )
   logging.info("Location setting: %s", setting or "island (default)")
 
+  tracked_names = [
+      n.strip() for n in config.tracked_agents.split(",") if n.strip()
+  ]
+  if tracked_names:
+    logging.info("Psychometric tracking only for: %s", tracked_names)
+
+  rescripting_names: list[str] = []
+  if config.nightly_rescripting:
+    requested = config.rescripting_agents.strip()
+    if not requested or requested.lower() == "all":
+      rescripting_names = sorted(cfg.name for cfg in agent_configs)
+    else:
+      rescripting_names = [
+          n.strip() for n in requested.split(",") if n.strip()
+      ]
+    logging.info(
+        "Nightly rescripting ON (%.1f tick) for: %s",
+        config.rescripting_duration,
+        rescripting_names,
+    )
+
   sim = island_simulation.IslandConcordiaSimulation(
       agent_configs=agent_configs,
       model=model,
@@ -780,7 +936,24 @@ def run_experiment(config: ExperimentConfig) -> dict[str, Any]:
       marketplace_rounds=config.marketplace_rounds,
       fiscal_config=config.fiscal_config,
       setting=setting,
+      rescripting_agents=rescripting_names,
+      rescripting_duration_ticks=config.rescripting_duration,
+      tracked_agents=tracked_names,
   )
+
+  with open(
+      os.path.join(output_dir, "rescripting_agents.json"), "w", encoding="utf-8"
+  ) as f:
+    json.dump(
+        {
+            "nightly_rescripting": config.nightly_rescripting,
+            "duration_ticks": config.rescripting_duration,
+            "agents": rescripting_names,
+            "tracked_agents": tracked_names or "all",
+        },
+        f,
+        indent=2,
+    )
 
   event_config_name = config.event_config
   if config.layoff_fraction > 0:
@@ -824,9 +997,38 @@ def run_experiment(config: ExperimentConfig) -> dict[str, Any]:
     scheduler = None
 
   step_count = [0]
+  last_checkpoint_tick = [0]
   total_start_time = time.time()
   per_tick_locations: dict[int, dict[str, str]] = {}
   raw_log: list[Mapping[str, Any]] = []
+
+  engine = sim._engine  # pylint: disable=protected-access
+  early_stop = run_control_lib.EarlyStop(output_dir, config.stop_at)
+  early_stop.install(engine)
+  streamer = (
+      run_control_lib.LogStreamer(
+          output_dir, engine, [*sim.entities, *sim.game_masters]
+      )
+      if config.stream_logs
+      else None
+  )
+
+  def sim_now() -> datetime_mod.datetime:
+    clock = sim.game_masters[0].get_component(
+        "clock", type_=fixed_clock.FixedIntervalClock
+    )
+    return datetime_mod.datetime.fromisoformat(
+        clock.get_state()["current_dt_iso"]
+    )
+
+  recall = recall_log_lib.RecallLog(
+      os.path.join(output_dir, "recall_log.jsonl"),
+      nightly_rescripting_lib.MEMORY_MARKER,
+      lambda: sim_now().isoformat(),
+  )
+  for entity in sim.entities:
+    memory = entity.get_component("__memory__")
+    recall.watch(entity.name, memory._memory_bank)  # pylint: disable=protected-access
 
   def step_callback(step_data: Any) -> None:
     del step_data
@@ -846,6 +1048,14 @@ def run_experiment(config: ExperimentConfig) -> dict[str, Any]:
           clock_state["current_dt_iso"]
       )
       scheduler.check_and_deliver(current_dt)
+
+    early_stop.check(sim_now())
+    if streamer:
+      streamer.flush(structured_log_adapter.sanitize_for_json)
+
+    if tick != last_checkpoint_tick[0]:
+      last_checkpoint_tick[0] = tick
+      _write_checkpoint(sim, output_dir, recall)
 
     if step > 0 and step % 5 == 0:
       with open(
@@ -873,6 +1083,16 @@ def run_experiment(config: ExperimentConfig) -> dict[str, Any]:
       raw_log=raw_log,
       step_callback=step_callback,
   )
+
+  if streamer:
+    # play() has already materialized whatever was not streamed yet.
+    with open(os.path.join(output_dir, "raw_log.jsonl"), "a") as f:
+      for entry in raw_log:
+        f.write(json.dumps(
+            structured_log_adapter.sanitize_for_json(dict(entry)), default=str
+        ) + "\n")
+    raw_log.clear()
+  _write_checkpoint(sim, output_dir, recall)
 
   if config.poll:
     for entity in sim.entities:
@@ -905,6 +1125,23 @@ def run_experiment(config: ExperimentConfig) -> dict[str, Any]:
         os.path.join(output_dir, "experience_data.json"), "w", encoding="utf-8"
     ) as f:
       json.dump(experience_data, f, indent=2, default=str)
+
+  # Save nightly rescripting results (treatment arm only)
+  rescripting_data = {}
+  for entity in sim.entities:
+    try:
+      nr = entity.get_component(
+          nightly_rescripting_lib.DEFAULT_RESCRIPTING_COMPONENT_KEY,
+          type_=nightly_rescripting_lib.NightlyRescripting,
+      )
+      rescripting_data[entity.name] = nr.get_results()
+    except (KeyError, AttributeError, TypeError):
+      pass
+  if rescripting_data:
+    with open(
+        os.path.join(output_dir, "rescripting_log.json"), "w", encoding="utf-8"
+    ) as f:
+      json.dump(rescripting_data, f, indent=2, default=str)
 
   # Save structured & HTML logs
   structured_dict = json.loads(results.to_json())
@@ -999,6 +1236,12 @@ def run_experiment(config: ExperimentConfig) -> dict[str, Any]:
       "total_wall_time_seconds": round(elapsed, 2),
       "engine_type": config.engine_type,
       "agent_prefab": config.agent_prefab,
+      "nightly_rescripting": config.nightly_rescripting,
+      "model_name": config.model_name,
+      "think": config.think,
+      "context_window": config.context_window,
+      "stopped_early": early_stop.reason,
+      "embedder_type": config.embedder_type,
   }
   with open(
       os.path.join(output_dir, "performance.json"), "w", encoding="utf-8"
@@ -1053,6 +1296,14 @@ def main(argv):
       enable_nighttime_marketplace=_ENABLE_NIGHTTIME_MARKETPLACE.value,
       marketplace_rounds=_MARKETPLACE_ROUNDS.value,
       fiscal_config=_FISCAL_CONFIG.value,
+      think=_THINK.value,
+      tracked_agents=_TRACKED_AGENTS.value,
+      nightly_rescripting=_NIGHTLY_RESCRIPTING.value,
+      rescripting_agents=_RESCRIPTING_AGENTS.value,
+      rescripting_duration=_RESCRIPTING_DURATION.value,
+      context_window=_CONTEXT_WINDOW.value,
+      stop_at=_STOP_AT.value,
+      stream_logs=_STREAM_LOGS.value,
   )
   run_experiment(config)
 

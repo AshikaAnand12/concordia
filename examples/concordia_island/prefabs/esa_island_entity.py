@@ -36,6 +36,7 @@ from examples.concordia_island.sim import daily_self_perception as daily_self_pe
 from examples.concordia_island.sim import emotion_processing_components
 from examples.concordia_island.sim import experience_reflection as experience_reflection_lib
 from examples.concordia_island.sim import important_memories as important_memories_lib
+from examples.concordia_island.sim import nightly_rescripting as nightly_rescripting_lib
 from examples.concordia_island.sim import periodic_working_memory as periodic_working_memory_lib
 from examples.concordia_island.sim import schedule_awareness as schedule_awareness_lib
 
@@ -335,6 +336,15 @@ class ESAIslandEntity(prefab_lib.Prefab):
         movement_decision_key,
         person_by_situation_key,
     ])
+
+    nightly_rescripting_lib.maybe_add_to_entity(
+        self.params,
+        components,
+        [component_order],
+        model,
+        name,
+        context_components=component_order,
+    )
 
     act_component = human_player.acting_component(
         player,

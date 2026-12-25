@@ -36,6 +36,7 @@ from examples.concordia_island import human_player
 from examples.concordia_island.sim import daily_self_perception as daily_self_perception_lib
 from examples.concordia_island.sim import experience_reflection as experience_reflection_lib
 from examples.concordia_island.sim import important_memories as important_memories_lib
+from examples.concordia_island.sim import nightly_rescripting as nightly_rescripting_lib
 from examples.concordia_island.sim import schedule_awareness as schedule_awareness_lib
 
 
@@ -424,6 +425,15 @@ class IslandEntity(prefab_lib.Prefab):
           context_components=component_order,
       )
       components[experience_reflection_key] = experience_reflection
+
+    nightly_rescripting_lib.maybe_add_to_entity(
+        self.params,
+        components,
+        [component_order],
+        model,
+        name,
+        context_components=component_order,
+    )
 
     act_component = human_player.acting_component(
         player,
