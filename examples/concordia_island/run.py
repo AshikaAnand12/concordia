@@ -93,8 +93,10 @@ from examples.concordia_island.sim import experience_reflection as experience_re
 from examples.concordia_island.sim import fixed_clock
 from examples.concordia_island.sim import locations
 from examples.concordia_island.sim import nightly_rescripting as nightly_rescripting_lib
+from examples.concordia_island.sim import prompt_log as prompt_log_lib
 from examples.concordia_island.sim import recall_log as recall_log_lib
 from examples.concordia_island.sim import run_control as run_control_lib
+from examples.concordia_island.sim import scripted_openers as scripted_openers_lib
 from examples.concordia_island.sim import social_scheduler as social_scheduler_lib
 from examples.concordia_island.sim import structured_log_adapter
 import numpy as np
@@ -110,6 +112,12 @@ _POPULATION_OFFSET = flags.DEFINE_integer(
 )
 _TICKS = flags.DEFINE_integer(
     "ticks", 5, "Number of ticks to run (5 for testing, 8 = 1 waking day)."
+)
+_SCRIPTED_OPENERS = flags.DEFINE_string(
+    "scripted_openers",
+    "",
+    "Name of an agent whom others approach only with fixed lines at fixed times"
+    " (see sim/scripted_openers.py).",
 )
 _EVENT_CONFIG = flags.DEFINE_string(
     "event_config",
@@ -425,6 +433,7 @@ class ExperimentConfig(NamedTuple):
   big_five: str = "bfi2"
   remove_traits_from_memory: bool = True
   event_config: str = ""
+  scripted_openers: str = ""
   laid_off_agents: str = ""
   first_dates: bool = False
   population_offset: int = 0
@@ -515,11 +524,13 @@ def _collect_component_results(sim, key: str, type_) -> dict[str, Any]:
   return results
 
 
-def _write_checkpoint(sim, output_dir: str, recall=None) -> None:
+def _write_checkpoint(
+    sim, output_dir: str, recall=None, prompts=None
+) -> None:
   """Saves the measurements gathered so far, so a crash loses little.
 
-  Writes the experience data, rescripting log, agent memories and recall counts
-  to ``checkpoint/``; the final files are still written at
+  Writes the experience data, rescripting log, agent memories and recall and
+  prompt counts to ``checkpoint/``; the final files are still written at
   the end of the run. Never raises: a failed checkpoint must not stop a run.
 
   Args:
@@ -547,6 +558,7 @@ def _write_checkpoint(sim, output_dir: str, recall=None) -> None:
             for e in sim.entities
         },
         "recall_summary.json": recall.summary() if recall else {},
+        "prompt_summary.json": prompts.summary() if prompts else {},
     }
     for filename, payload in data.items():
       path = os.path.join(checkpoint_dir, filename)
@@ -919,6 +931,14 @@ def run_experiment(config: ExperimentConfig) -> dict[str, Any]:
         config._replace(think="on")
     )
 
+  prompts = prompt_log_lib.PromptLog(
+      os.path.join(output_dir, "prompt_log.jsonl"),
+      nightly_rescripting_lib.MEMORY_MARKER,
+  )
+  model = prompts.wrap(model)
+  if judge_model is not None:
+    judge_model = prompts.wrap(judge_model)
+
   sim = island_simulation.IslandConcordiaSimulation(
       agent_configs=agent_configs,
       model=model,
@@ -1004,6 +1024,15 @@ def run_experiment(config: ExperimentConfig) -> dict[str, Any]:
   else:
     scheduler = None
 
+  openers = None
+  if config.scripted_openers:
+    openers = scripted_openers_lib.ScriptedOpeners(
+        config.scripted_openers,
+        [cfg.name for cfg in agent_configs],
+        sim.game_masters,
+        os.path.join(output_dir, "scripted_openers.jsonl"),
+    )
+
   step_count = [0]
   last_checkpoint_tick = [0]
   total_start_time = time.time()
@@ -1034,7 +1063,9 @@ def run_experiment(config: ExperimentConfig) -> dict[str, Any]:
       nightly_rescripting_lib.MEMORY_MARKER,
       lambda: sim_now().isoformat(),
   )
+  prompts.set_clock(lambda: sim_now().isoformat())
   for entity in sim.entities:
+    prompts.watch(entity.name, entity.get_act_component())
     memory = entity.get_component("__memory__")
     recall.watch(entity.name, memory._memory_bank)  # pylint: disable=protected-access
 
@@ -1057,13 +1088,16 @@ def run_experiment(config: ExperimentConfig) -> dict[str, Any]:
       )
       scheduler.check_and_deliver(current_dt)
 
+    if openers is not None:
+      openers.check_and_deliver(sim_now())
+
     early_stop.check(sim_now())
     if streamer:
       streamer.flush(structured_log_adapter.sanitize_for_json)
 
     if tick != last_checkpoint_tick[0]:
       last_checkpoint_tick[0] = tick
-      _write_checkpoint(sim, output_dir, recall)
+      _write_checkpoint(sim, output_dir, recall, prompts)
 
     if step > 0 and step % 5 == 0:
       with open(
@@ -1100,7 +1134,7 @@ def run_experiment(config: ExperimentConfig) -> dict[str, Any]:
             structured_log_adapter.sanitize_for_json(dict(entry)), default=str
         ) + "\n")
     raw_log.clear()
-  _write_checkpoint(sim, output_dir, recall)
+  _write_checkpoint(sim, output_dir, recall, prompts)
 
   if config.poll:
     for entity in sim.entities:
@@ -1150,6 +1184,12 @@ def run_experiment(config: ExperimentConfig) -> dict[str, Any]:
         os.path.join(output_dir, "rescripting_log.json"), "w", encoding="utf-8"
     ) as f:
       json.dump(rescripting_data, f, indent=2, default=str)
+
+  # Written after the final survey, so its prompts are counted too.
+  with open(
+      os.path.join(output_dir, "prompt_summary.json"), "w", encoding="utf-8"
+  ) as f:
+    json.dump(prompts.summary(), f, indent=2)
 
   # Save structured & HTML logs
   structured_dict = json.loads(results.to_json())
@@ -1293,6 +1333,7 @@ def main(argv):
       big_five=_BIG_FIVE.value,
       remove_traits_from_memory=_REMOVE_TRAITS_FROM_MEMORY.value,
       event_config=_EVENT_CONFIG.value,
+      scripted_openers=_SCRIPTED_OPENERS.value,
       laid_off_agents=_LAID_OFF_AGENTS.value,
       first_dates=_FIRST_DATES.value,
       population_offset=_POPULATION_OFFSET.value,

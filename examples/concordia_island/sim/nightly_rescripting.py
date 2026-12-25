@@ -64,6 +64,7 @@ from concordia.components.agent import memory as memory_component
 from concordia.document import interactive_document
 from concordia.language_model import language_model
 from concordia.typing import entity_component
+from examples.concordia_island.sim import prompt_log
 from examples.concordia_island.sim import recall_log
 
 DEFAULT_RESCRIPTING_COMPONENT_KEY = 'NightlyRescripting'
@@ -276,7 +277,10 @@ class NightlyRescripting(
       return
     self._done_dates.add(date)
     try:
-      result = self._run_exercise(date)
+      with prompt_log.purpose(
+          prompt_log.REHEARSAL_EXERCISE, self._agent_name
+      ):
+        result = self._run_exercise(date)
     except Exception as e:  # pylint: disable=broad-exception-caught
       if not getattr(e, 'is_llm_call_failure', False):
         raise

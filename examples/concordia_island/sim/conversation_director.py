@@ -355,6 +355,8 @@ class ConversationDirector(
     # Check cooldowns for all potential pairs
     available = []
     for agent in free_agents:
+      if conv_state.is_reserved(agent):
+        continue
       has_cooldown = False
       for other in free_agents:
         if other != agent and conv_state.is_pair_in_cooldown(
@@ -397,6 +399,9 @@ class ConversationDirector(
           max_turns=spec.max_turns,
           context=spec.observation,
       )
+
+      if conv_id < 0:
+        continue
 
       # Inject shared observation to all participants
       make_obs = self._get_make_observation()

@@ -11,14 +11,15 @@ cd "$(dirname "$0")/../.."
 NAME="${NAME:-Sarah Graham}"
 export OLLAMA_HOST="${OLLAMA_HOST:-http://localhost:11434}"
 COMMON=(
-  --personas_date=concordia_island_100 --agents=2 --ticks="${TICKS:-240}"
+  --personas_date=concordia_island_100 --agents="${AGENTS:-5}" --ticks="${TICKS:-240}"
   --start_time="Thursday, January 1st, 7:00 AM"
   --agent_prefab=esa --engine_type=async
   --api_type=ollama --model_name="${MODEL:-qwen3:8b}" --think=off --poll=True
   --context_window=16384 --embedder_type=sentence_transformers
   --stream_logs=True --stop_at="${STOP_AT:-}"
   --verbosity=-1  # Warnings and errors only; keeps run.log small.
-  --event_config=recurring_argument
+  --scripted_openers="$NAME"  # Same openers in both arms.
+  --first_dates=False  # Date events would add unscripted situations.
   --laid_off_agents="$NAME" --tracked_agents="$NAME"
 )
 

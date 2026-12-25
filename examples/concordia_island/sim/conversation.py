@@ -106,6 +106,8 @@ class Conversation:
   terminate_check_min_turn: int = DEFAULT_TERMINATE_CHECK_MIN_TURN
   wall_start_time: float = dataclasses.field(default_factory=time.monotonic)
   context: str = ''
+  # Who must still hear a scripted opening line before they can answer it.
+  unheard_by: str = ''
 
 
 class AsyncConversationState(entity_component.ContextComponent):
@@ -137,6 +139,38 @@ class AsyncConversationState(entity_component.ContextComponent):
     self._completed_pairs: dict[frozenset[str], int] = {}
     self._last_seen_index: dict[str, int] = {}
     self._live_observers: dict[str, Callable[[str], None]] = {}
+    self._reserved: set[str] = set()
+
+  def reserve(self, player: str) -> None:
+    """From now on only `open_scripted` can start a talk with `player`."""
+    with self._lock:
+      self._reserved.add(player)
+
+  def is_reserved(self, player: str) -> bool:
+    with self._lock:
+      return player in self._reserved
+
+  def open_scripted(
+      self,
+      speaker: str,
+      listener: str,
+      location: str,
+      line: str,
+      note: str = '',
+  ) -> int:
+    """Starts a conversation in which `speaker` has already said `line`."""
+    with self._lock:
+      conv_id = self.create_conversation(
+          (speaker, listener),
+          location,
+          context=(
+              f'{speaker} walks up to {listener} and says: "{line}" {note}'
+          ).strip(),
+          scripted=True,
+      )
+      self.add_utterance(speaker, line)
+      self._conversations[conv_id].unheard_by = listener
+      return conv_id
 
   def observe_live(self, player: str, observe: Callable[[str], None]) -> None:
     """Deliver other speakers' lines immediately, including the closing turn.
@@ -165,6 +199,7 @@ class AsyncConversationState(entity_component.ContextComponent):
       max_turns: int | None = None,
       terminate_check_min_turn: int | None = None,
       context: str = '',
+      scripted: bool = False,
   ) -> int:
     """Start a new conversation between co-located agents.
 
@@ -176,11 +211,14 @@ class AsyncConversationState(entity_component.ContextComponent):
         Defaults to DEFAULT_TERMINATE_CHECK_MIN_TURN (4). Set higher (e.g. 30)
         for scheduled dates to let them develop before the GM can cut them.
       context: Optional context string to pass to the conversation.
+      scripted: Allows a reserved player to take part.
 
     Returns:
-      The conversation ID.
+      The conversation ID, or -1 if a participant is reserved.
     """
     with self._lock:
+      if not scripted and self._reserved.intersection(participants):
+        return -1
       for p in participants:
         if p in self._player_to_conv:
           existing_conv_id = self._player_to_conv[p]
@@ -319,6 +357,9 @@ class AsyncConversationState(entity_component.ContextComponent):
       if conv.participants[conv.turn] != player_name:
         return False
       if not text or not text.strip():
+        return False
+      # An action chosen before the opener was heard is not a reply to it.
+      if conv.unheard_by == player_name:
         return False
 
       conv.utterances.append((player_name, text))
@@ -473,6 +514,10 @@ class AsyncConversationState(entity_component.ContextComponent):
 
       if seen_key not in self._last_seen_index:
         self._last_seen_index[seen_key] = -1
+        if conv.unheard_by == player_name:
+          # The context quotes the opening line, so do not deliver it twice.
+          conv.unheard_by = ''
+          self._last_seen_index[seen_key] = 0
         lines = []
         if conv.context:
           lines.append(conv.context)

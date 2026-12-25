@@ -364,6 +364,13 @@ intervention) next to (not in place
 of) the original memory. `--rescripting_duration=0.5` (default) reserves the
 final hour of the 9–11 PM tick for it; `1.0` uses the whole tick.
 
+`--scripted_openers="<name>"` (used by `run_rescripting_experiment.sh`) fixes
+how others approach that agent. Each day at the community center they open
+friendly chats at 9 AM, 11 AM, 3 PM and 5 PM and one hurtful one at 1 PM, with
+lines from `sim/scripted_openers.py`; the other agents take turns as speaker.
+No other conversation with the agent can start. Replies and later turns are generated, so
+the arms share their openers but not whole conversations.
+
 Run the two arms with identical settings, changing only the flag:
 
 ```bash
@@ -444,4 +451,10 @@ python -m examples.concordia_island.ui.map_dashboard \
 memory does not grow with the logs. `touch <output_dir>/STOP`, SIGTERM or
 `--stop_at` ends a run cleanly, with the final survey and all outputs.
 `recall_log.jsonl` records when rehearsal memories are retrieved.
+`prompt_log.jsonl` holds the prompt and reply of every action decision, plus any
+other model call whose prompt contains a rehearsal. `prompt_summary.json` gives,
+per agent, `action_decisions` and `action_decisions_with_rehearsal`: how often
+the agent's own rehearsal was in the prompt that chose an action. Rehearsals are
+matched by their wording, so paraphrases or summaries of them are not counted,
+and being in the prompt does not show that the model used it.
 `run_rescripting_experiment.sh` launches both arms.
