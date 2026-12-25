@@ -56,6 +56,7 @@ class OllamaLanguageModel(language_model.LanguageModel):
       *,
       system_message: str = _DEFAULT_SYSTEM_MESSAGE,
       think: bool | None = None,
+      context_window: int | None = None,
       measurements: measurements_lib.Measurements | None = None,
       channel: str = language_model.DEFAULT_STATS_CHANNEL,
   ) -> None:
@@ -70,6 +71,8 @@ class OllamaLanguageModel(language_model.LanguageModel):
           None preserves the provider default and omits the request field.
           False can reduce response latency; it can also change answer quality.
           Reasoning traces are never returned as the sampled answer.
+        context_window: Context size in tokens (Ollama's num_ctx). None uses the
+          server's default, which silently truncates longer prompts.
         measurements: The measurements object to log usage statistics to.
         channel: The channel to write the statistics to.
     """
@@ -78,6 +81,9 @@ class OllamaLanguageModel(language_model.LanguageModel):
     self._thinking_options: _ThinkingOptions = {}
     if think is not None:
       self._thinking_options['think'] = think
+    self._context_options = (
+        {} if context_window is None else {'num_ctx': context_window}
+    )
     self._model_name = model_name
     self._client = ollama.Client()
     self._system_message = system_message
@@ -109,6 +115,7 @@ class OllamaLanguageModel(language_model.LanguageModel):
         model=self._model_name,
         prompt=prompt_with_system_message,
         options={
+            **self._context_options,
             'stop': terminators,
             'temperature': temperature,
             'top_p': top_p,
@@ -162,6 +169,7 @@ class OllamaLanguageModel(language_model.LanguageModel):
               f'of these response values: {json.dumps(list(responses))}.'
           ),
           options={
+              **self._context_options,
               'stop': (),
               'temperature': temperature,
               **({'seed': seed} if seed is not None else {}),
