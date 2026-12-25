@@ -17,6 +17,7 @@ COMMON=(
   --api_type=ollama --model_name="${MODEL:-qwen3:8b}" --think=off --poll=True
   --context_window=16384 --embedder_type=sentence_transformers
   --stream_logs=True --stop_at="${STOP_AT:-}"
+  --verbosity=-1  # Warnings and errors only; keeps run.log small.
   --event_config=recurring_argument
   --laid_off_agents="$NAME" --tracked_agents="$NAME"
 )
